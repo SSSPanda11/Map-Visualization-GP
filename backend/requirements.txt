@@ -1,4 +1,5 @@
 fastapi
-uvicorn
-pandas
+uvicorn[standard]
+asyncpg
 python-dotenv
+psycopg2-binary
