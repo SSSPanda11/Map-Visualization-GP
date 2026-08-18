@@ -1,7 +1,8 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
-  /* config options here */
+  // Transpile maplibre-gl for Next.js compatibility
+  transpilePackages: ["maplibre-gl"],
 };
 
 export default nextConfig;

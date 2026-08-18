@@ -1,9 +1,11 @@
 version: '3.8'
 
 services:
+  # ── PostgreSQL + PostGIS ─────────────────────────────────────────────
   db:
     image: postgis/postgis:15-3.3
     container_name: pos_map_db
+    restart: unless-stopped
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: password
@@ -13,6 +15,32 @@ services:
     volumes:
       - pos_map_data:/var/lib/postgresql/data
       - ./db-init:/docker-entrypoint-initdb.d
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U postgres -d pos_map" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── FastAPI Backend ──────────────────────────────────────────────────
+  api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: pos_map_api
+    restart: unless-stopped
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_NAME: pos_map
+      DB_USER: postgres
+      DB_PASS: password
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+    volumes:
+      - ./backend:/app
 
 volumes:
   pos_map_data:

@@ -3,7 +3,6 @@ from fastapi import FastAPI, Query, HTTPException, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from typing import Optional
 import asyncpg
-import json
 
 from database import create_pool, close_pool, get_db_pool
 
@@ -27,11 +26,27 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # Tighten in production
+    allow_origins=["*"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+# ─── Helpers ──────────────────────────────────────────────────────────────────
+def build_where(filters: dict) -> tuple[str, list]:
+    """
+    Build a SQL WHERE clause and parameter list from a filter dictionary.
+    Empty-string values are ignored.
+    """
+    conditions = []
+    params = []
+    for col, val in filters.items():
+        if val:
+            params.append(val)
+            conditions.append(f"{col} = ${len(params)}")
+    clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+    return clause, params
 
 
 # ─── Health ───────────────────────────────────────────────────────────────────
@@ -50,63 +65,34 @@ async def get_hierarchy(
     pool: asyncpg.Pool = Depends(get_db_pool),
 ):
     """
-    Returns distinct values for each cascading filter level.
-    Results are progressively narrowed based on the filters provided.
+    Returns distinct available values for each filter level.
+    Each level is narrowed by all filters that apply above it.
     """
-    conditions = []
-    params = []
-
-    if circle:
-        params.append(circle)
-        conditions.append(f"circle = ${len(params)}")
-    if region:
-        params.append(region)
-        conditions.append(f"region = ${len(params)}")
-    if cluster:
-        params.append(cluster)
-        conditions.append(f"cluster = ${len(params)}")
-    if territory:
-        params.append(territory)
-        conditions.append(f"territory = ${len(params)}")
-
-    where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
-
     async with pool.acquire() as conn:
         try:
-            circles = await conn.fetch(
-                f"SELECT DISTINCT circle FROM pos_records WHERE circle IS NOT NULL ORDER BY circle"
-            )
-            regions = await conn.fetch(
-                f"SELECT DISTINCT region FROM pos_records {('WHERE circle = $1' if circle else '')} AND region IS NOT NULL ORDER BY region"
-                if circle else
-                f"SELECT DISTINCT region FROM pos_records WHERE region IS NOT NULL ORDER BY region"
-                , *([circle] if circle else [])
-            )
-            clusters = await conn.fetch(
-                f"SELECT DISTINCT cluster FROM pos_records {where_clause} {'AND' if conditions else 'WHERE'} cluster IS NOT NULL ORDER BY cluster"
-                if circle or region else
-                f"SELECT DISTINCT cluster FROM pos_records WHERE cluster IS NOT NULL ORDER BY cluster"
-                , *params
-            )
-            territories = await conn.fetch(
-                f"SELECT DISTINCT territory FROM pos_records {where_clause} {'AND' if conditions else 'WHERE'} territory IS NOT NULL ORDER BY territory"
-                if circle or region or cluster else
-                f"SELECT DISTINCT territory FROM pos_records WHERE territory IS NOT NULL ORDER BY territory"
-                , *params
-            )
-            me_codes = await conn.fetch(
-                f"SELECT DISTINCT me_code FROM pos_records {where_clause} {'AND' if conditions else 'WHERE'} me_code IS NOT NULL ORDER BY me_code"
-                if params else
-                f"SELECT DISTINCT me_code FROM pos_records WHERE me_code IS NOT NULL ORDER BY me_code"
-                , *params
-            )
+            async def distinct_vals(col: str, filter_dict: dict) -> list[str]:
+                """Fetch distinct non-null values for `col`, filtered by filter_dict."""
+                w, p = build_where(filter_dict)
+                # Always AND in the IS NOT NULL check for the target column
+                if w:
+                    sql = f"SELECT DISTINCT {col} FROM pos_records {w} AND {col} IS NOT NULL ORDER BY {col}"
+                else:
+                    sql = f"SELECT DISTINCT {col} FROM pos_records WHERE {col} IS NOT NULL ORDER BY {col}"
+                rows = await conn.fetch(sql, *p)
+                return [r[col] for r in rows]
+
+            circles     = await distinct_vals("circle",    {})
+            regions     = await distinct_vals("region",    {"circle": circle})
+            clusters    = await distinct_vals("cluster",   {"circle": circle, "region": region})
+            territories = await distinct_vals("territory", {"circle": circle, "region": region, "cluster": cluster})
+            me_codes    = await distinct_vals("me_code",   {"circle": circle, "region": region, "cluster": cluster, "territory": territory})
 
             return {
-                "circles": [r["circle"] for r in circles],
-                "regions": [r["region"] for r in regions],
-                "clusters": [r["cluster"] for r in clusters],
-                "territories": [r["territory"] for r in territories],
-                "me_codes": [r["me_code"] for r in me_codes],
+                "circles": circles,
+                "regions": regions,
+                "clusters": clusters,
+                "territories": territories,
+                "me_codes": me_codes,
             }
         except Exception as e:
             raise HTTPException(status_code=500, detail=str(e))
@@ -126,42 +112,32 @@ async def get_map_data(
     pool: asyncpg.Pool = Depends(get_db_pool),
 ):
     """
-    Returns GeoJSON FeatureCollection of POS points within the given bounding box.
-    Automatically limits points based on zoom level for performance.
+    Returns a GeoJSON FeatureCollection for POS points within the bounding box.
+    Uses PostGIS GIST index for fast spatial filtering.
     """
     conditions = []
-    params = []
+    params: list = []
 
-    # Parse BBOX
+    # Spatial bounding box filter
     if bbox:
         try:
             west, south, east, north = [float(v) for v in bbox.split(",")]
-            params.append(west)
-            params.append(south)
-            params.append(east)
-            params.append(north)
+            params = [west, south, east, north]
             conditions.append(
-                f"geom && ST_MakeEnvelope(${len(params)-3}, ${len(params)-2}, ${len(params)-1}, ${len(params)}, 4326)"
+                "geom && ST_MakeEnvelope($1, $2, $3, $4, 4326)"
             )
         except ValueError:
-            raise HTTPException(status_code=400, detail="Invalid bbox format. Use: west,south,east,north")
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid bbox. Use format: west,south,east,north"
+            )
 
     # Hierarchy filters
-    if circle:
-        params.append(circle)
-        conditions.append(f"circle = ${len(params)}")
-    if region:
-        params.append(region)
-        conditions.append(f"region = ${len(params)}")
-    if cluster:
-        params.append(cluster)
-        conditions.append(f"cluster = ${len(params)}")
-    if territory:
-        params.append(territory)
-        conditions.append(f"territory = ${len(params)}")
-    if me_code:
-        params.append(me_code)
-        conditions.append(f"me_code = ${len(params)}")
+    for col, val in [("circle", circle), ("region", region), ("cluster", cluster),
+                     ("territory", territory), ("me_code", me_code)]:
+        if val:
+            params.append(val)
+            conditions.append(f"{col} = ${len(params)}")
 
     where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
     params.append(limit)
@@ -169,8 +145,6 @@ async def get_map_data(
     query = f"""
         SELECT
             pos_code,
-            latitude,
-            longitude,
             circle,
             region,
             cluster,
@@ -186,24 +160,24 @@ async def get_map_data(
     async with pool.acquire() as conn:
         try:
             rows = await conn.fetch(query, *params)
-            features = []
-            for row in rows:
-                features.append({
+            features = [
+                {
                     "type": "Feature",
                     "geometry": {
                         "type": "Point",
-                        "coordinates": [float(row["lon"]), float(row["lat"])]
+                        "coordinates": [float(row["lon"]), float(row["lat"])],
                     },
                     "properties": {
                         "pos_code": row["pos_code"],
-                        "circle": row["circle"],
-                        "region": row["region"],
-                        "cluster": row["cluster"],
-                        "territory": row["territory"],
-                        "me_code": row["me_code"],
-                    }
-                })
-
+                        "circle": row["circle"] or "",
+                        "region": row["region"] or "",
+                        "cluster": row["cluster"] or "",
+                        "territory": row["territory"] or "",
+                        "me_code": row["me_code"] or "",
+                    },
+                }
+                for row in rows
+            ]
             return {
                 "type": "FeatureCollection",
                 "features": features,
@@ -219,13 +193,12 @@ async def get_pos_detail(
     pos_code: str,
     pool: asyncpg.Pool = Depends(get_db_pool),
 ):
-    """Returns full details for a single POS point."""
+    """Returns full detail record for a single POS."""
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
             """
             SELECT pos_code, latitude, longitude, circle, region, cluster, territory, me_code
-            FROM pos_records
-            WHERE pos_code = $1
+            FROM pos_records WHERE pos_code = $1
             """,
             pos_code,
         )
@@ -244,34 +217,15 @@ async def get_summary(
     me_code: Optional[str] = Query(None),
     pool: asyncpg.Pool = Depends(get_db_pool),
 ):
-    """Returns total POS count (total and filtered)."""
-    conditions = []
-    params = []
-
-    if circle:
-        params.append(circle)
-        conditions.append(f"circle = ${len(params)}")
-    if region:
-        params.append(region)
-        conditions.append(f"region = ${len(params)}")
-    if cluster:
-        params.append(cluster)
-        conditions.append(f"cluster = ${len(params)}")
-    if territory:
-        params.append(territory)
-        conditions.append(f"territory = ${len(params)}")
-    if me_code:
-        params.append(me_code)
-        conditions.append(f"me_code = ${len(params)}")
-
-    where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+    """Returns total and filtered POS counts for KPI display."""
+    f_where, f_params = build_where({
+        "circle": circle, "region": region, "cluster": cluster,
+        "territory": territory, "me_code": me_code,
+    })
 
     async with pool.acquire() as conn:
         total = await conn.fetchval("SELECT COUNT(*) FROM pos_records")
         filtered = await conn.fetchval(
-            f"SELECT COUNT(*) FROM pos_records {where_clause}", *params
+            f"SELECT COUNT(*) FROM pos_records {f_where}", *f_params
         )
-        return {
-            "total": total,
-            "filtered": filtered,
-        }
+        return {"total": int(total), "filtered": int(filtered)}
